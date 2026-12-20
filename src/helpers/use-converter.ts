@@ -51,6 +51,70 @@ async function probeFile(inputPath: string): Promise<ProbeResult> {
     return { durationSeconds, hasVideo, sizeBytes };
 }
 
+type VideoEncoder = 'h264_nvenc' | 'h264_amf' | 'h264_qsv' | 'libx264';
+
+// Hardware encoders in preference order: a discrete NVIDIA/AMD GPU before Intel's integrated
+// Quick Sync, so a desktop with both picks the dGPU. h264_mf (Media Foundation) is left out on
+// purpose: with no GPU driver it silently falls back to a software MFT with weak rate control.
+const HARDWARE_ENCODERS: VideoEncoder[] = ['h264_nvenc', 'h264_amf', 'h264_qsv'];
+
+// Each targets roughly the same visual quality as libx264 crf 20. Hardware encoders give up some
+// compression efficiency for speed, so their files run somewhat larger at the same quality.
+const VIDEO_ENCODER_ARGS: Record<VideoEncoder, string[]> = {
+    h264_nvenc: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', '23', '-b:v', '0', '-pix_fmt', 'yuv420p'],
+    h264_amf: ['-c:v', 'h264_amf', '-usage', 'transcoding', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '20', '-qp_p', '22', '-qp_b', '24', '-pix_fmt', 'yuv420p'],
+    // Quick Sync only accepts nv12 for 8-bit input; it is the same 4:2:0 layout as yuv420p.
+    h264_qsv: ['-c:v', 'h264_qsv', '-preset', 'medium', '-global_quality', '23', '-pix_fmt', 'nv12'],
+    // veryfast rather than medium: on a 4-core CPU, medium encodes 1080p at only ~1.4-2x
+    // realtime, so a 50-minute video takes over half an hour. veryfast is ~2x quicker and,
+    // because CRF targets a quality level rather than a bitrate, benchmarked slightly
+    // smaller at the same crf 20 — the tradeoff is compression efficiency, not visible quality.
+    libx264: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'],
+};
+
+const ENCODER_PROBE_TIMEOUT_MS = 15_000;
+
+// Being compiled into ffmpeg says nothing about the machine (the bundled build lists nvenc, amf
+// and qsv everywhere), so each candidate is proven with a short real encode using the exact
+// arguments a conversion would use. A missing GPU or driver fails in well under a second.
+async function encoderWorks(encoder: VideoEncoder): Promise<boolean> {
+    const args = ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=black:s=1280x720:r=30', '-frames:v', '10', ...VIDEO_ENCODER_ARGS[encoder], '-f', 'null', '-'];
+    const command = Command.sidecar('binaries/ffmpeg', args);
+    return new Promise<boolean>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (ok: boolean) => {
+            clearTimeout(timer);
+            resolve(ok);
+        };
+        command.on('close', (data) => finish(data.code === 0));
+        command.on('error', () => finish(false));
+        command.spawn().then((child) => {
+            // A wedged driver must not stall the conversion queue forever.
+            timer = setTimeout(() => {
+                child.kill().catch(() => {});
+                finish(false);
+            }, ENCODER_PROBE_TIMEOUT_MS);
+        }, () => finish(false));
+    });
+}
+
+let videoEncoderDetection: Promise<VideoEncoder> | null = null;
+
+// Detected once per app run, on the first video conversion, and shared by every useConverter().
+function detectVideoEncoder(): Promise<VideoEncoder> {
+    videoEncoderDetection ??= (async () => {
+        for (const encoder of HARDWARE_ENCODERS) {
+            if (await encoderWorks(encoder)) {
+                console.info(`Video conversion will use hardware encoder ${encoder}`);
+                return encoder;
+            }
+        }
+        console.info('No working hardware video encoder found; video conversion will use libx264');
+        return 'libx264';
+    })();
+    return videoEncoderDetection;
+}
+
 async function removePartialOutput(outputPath: string | null): Promise<void> {
     if (!outputPath) return;
     try {
@@ -117,16 +181,32 @@ export default function useConverter() {
         });
     }, { key: 'update-conversion-progress', wait: 500 });
 
-    const runConversion = async (initialState: ConversionState): Promise<void> => {
+    const failConversion = (state: ConversionState, errorMessage: string, notify: boolean) => {
+        const erroredState: ConversionState = { ...state, conversion_status: 'errored', error_message: errorMessage };
+        setConversionState(erroredState);
+        conversionStatusUpdater.mutate({ conversion_id: state.conversion_id, conversion_status: 'errored', error_message: errorMessage }, {
+            onSuccess: () => {
+                queryClient.invalidateQueries({ queryKey: ['conversion-states'] });
+                if (notify) {
+                    toast.error("Conversion Failed", {
+                        description: `Failed to convert "${state.input_filename}".`,
+                    });
+                }
+            },
+            onError: (error) => console.error("Failed to update conversion status:", error)
+        });
+    };
+
+    // encoderOverride is only passed for the libx264 retry after a hardware encode fails.
+    const runConversion = async (initialState: ConversionState, encoderOverride?: VideoEncoder): Promise<void> => {
         const rawOutputPath = buildOutputPath(initialState.input_path, initialState.output_format);
         const outputPath = await generateSafeFilePath(rawOutputPath);
 
-        const args = initialState.conversion_type === 'video_to_mp4'
-            // veryfast rather than medium: on a 4-core CPU, medium encodes 1080p at only ~1.4-2x
-            // realtime, so a 50-minute video takes over half an hour. veryfast is ~2x quicker and,
-            // because CRF targets a quality level rather than a bitrate, benchmarked slightly
-            // smaller at the same crf 20 — the tradeoff is compression efficiency, not visible quality.
-            ? ['-y', '-i', initialState.input_path, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', outputPath]
+        const isVideo = initialState.conversion_type === 'video_to_mp4';
+        const encoder: VideoEncoder | null = isVideo ? (encoderOverride ?? await detectVideoEncoder()) : null;
+
+        const args = encoder
+            ? ['-y', '-i', initialState.input_path, ...VIDEO_ENCODER_ARGS[encoder], '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', outputPath]
             : ['-y', '-i', initialState.input_path, '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2', '-progress', 'pipe:1', '-nostats', outputPath];
 
         const command = Command.sidecar('binaries/ffmpeg', args);
@@ -134,6 +214,12 @@ export default function useConverter() {
         // Mutable — the progress handler below must see process_id after spawn(),
         // not the initialState snapshot from before the process existed.
         let currentState: ConversionState = { ...initialState };
+        // Last few stderr lines, so a failed encode leaves a reason in the console.
+        const stderrTail: string[] = [];
+        command.stderr.on('data', (line: string) => {
+            stderrTail.push(line.trimEnd());
+            if (stderrTail.length > 10) stderrTail.shift();
+        });
 
         command.stdout.on('data', (line: string) => {
             const trimmed = line.trim();
@@ -164,14 +250,37 @@ export default function useConverter() {
         });
 
         command.on('close', async (data: any) => {
-            settledConversionIds.add(currentState.conversion_id);
             if (canceledConversionIds.has(currentState.conversion_id)) {
+                settledConversionIds.add(currentState.conversion_id);
                 // cancelConversion owns the store/DB cleanup; the file is only
                 // deletable now that ffmpeg has released it.
                 await removePartialOutput(outputPath);
                 processQueuedConversions();
                 return;
             }
+            if (data.code !== 0 && encoder && encoder !== 'libx264') {
+                // A working GPU encoder can still reject a particular input: beyond its size
+                // limits (h264 hardware tops out around 4096 px wide, so 8K fails), an unusual
+                // pixel format, or a driver hiccup. Redo it on the CPU rather than fail it.
+                // Not marked settled: the conversion goes on, and a late progress save from
+                // this attempt only rewrites 'converting', which the retry sets again anyway.
+                console.warn(`${encoder} failed on "${currentState.input_filename}" (code ${data.code}); retrying with libx264.\n${stderrTail.join('\n')}`);
+                await removePartialOutput(outputPath);
+                // 'starting' (with no pid) disables Cancel until the retry's ffmpeg exists, as for
+                // a fresh start, and still counts as ongoing so the queue doesn't start another.
+                const retryState: ConversionState = { ...currentState, conversion_status: 'starting', process_id: null, progress: null, speed: null };
+                setConversionState(retryState);
+                try {
+                    await runConversion(retryState, 'libx264');
+                } catch (e) {
+                    console.error(`Failed to start libx264 retry: ${e}`);
+                    settledConversionIds.add(currentState.conversion_id);
+                    failConversion(retryState, String(e), true);
+                    processQueuedConversions();
+                }
+                return;
+            }
+            settledConversionIds.add(currentState.conversion_id);
             if (data.code === 0) {
                 let filesize: number | null = null;
                 try {
@@ -201,17 +310,8 @@ export default function useConverter() {
                 });
                 processQueuedConversions();
             } else {
-                const erroredState: ConversionState = { ...currentState, conversion_status: 'errored', error_message: `ffmpeg exited with code ${data.code}` };
-                setConversionState(erroredState);
-                conversionStatusUpdater.mutate({ conversion_id: currentState.conversion_id, conversion_status: 'errored', error_message: `ffmpeg exited with code ${data.code}` }, {
-                    onSuccess: () => {
-                        queryClient.invalidateQueries({ queryKey: ['conversion-states'] });
-                        toast.error("Conversion Failed", {
-                            description: `Failed to convert "${currentState.input_filename}".`,
-                        });
-                    },
-                    onError: (error) => console.error("Failed to update conversion status:", error)
-                });
+                console.error(`ffmpeg (${encoder ?? 'audio'}) exited with code ${data.code} on "${currentState.input_filename}":\n${stderrTail.join('\n')}`);
+                failConversion(currentState, `ffmpeg exited with code ${data.code}`, true);
                 processQueuedConversions();
             }
         });
@@ -220,14 +320,7 @@ export default function useConverter() {
             settledConversionIds.add(currentState.conversion_id);
             if (canceledConversionIds.has(currentState.conversion_id)) return;
             console.error(`Error converting file: ${error}`);
-            const erroredState: ConversionState = { ...currentState, conversion_status: 'errored', error_message: String(error) };
-            setConversionState(erroredState);
-            conversionStatusUpdater.mutate({ conversion_id: currentState.conversion_id, conversion_status: 'errored', error_message: String(error) }, {
-                onSuccess: () => {
-                    queryClient.invalidateQueries({ queryKey: ['conversion-states'] });
-                },
-                onError: (err) => console.error("Failed to update conversion status:", err)
-            });
+            failConversion(currentState, String(error), false);
             processQueuedConversions();
         });
 
@@ -341,14 +434,7 @@ export default function useConverter() {
             console.error("Error processing conversion queue:", e);
             // Failed before ffmpeg was running (e.g. spawn failed). Left as 'starting' it would
             // count as ongoing forever and block the queue — and Cancel is disabled while starting.
-            const erroredState: ConversionState = { ...startingState, conversion_status: 'errored', error_message: String(e) };
-            setConversionState(erroredState);
-            conversionStatusUpdater.mutate({ conversion_id: startingState.conversion_id, conversion_status: 'errored', error_message: String(e) }, {
-                onSuccess: () => {
-                    queryClient.invalidateQueries({ queryKey: ['conversion-states'] });
-                },
-                onError: (err) => console.error("Failed to update conversion status:", err)
-            });
+            failConversion(startingState, String(e), false);
         } finally {
             isProcessingQueueRef.current = false;
         }
